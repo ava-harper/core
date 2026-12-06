@@ -49,6 +49,9 @@ type ownerTableType struct {
 	name           string
 	key            *ownerKey
 	updateInterval time.Duration
+	// lastUpdated is when lastSeen was last written, read and written only
+	// by the keepalive loop
+	lastUpdated time.Time
 }
 
 func (t *ownerTableType) DeleteCallback(op string, wKey interface{}) {
@@ -58,12 +61,51 @@ func (t *ownerTableType) DeleteCallback(op string, wKey interface{}) {
 	}
 }
 
+// keepaliveAction is what the keepalive loop does after an update of
+// lastSeen
+type keepaliveAction int
+
+const (
+	keepaliveOK keepaliveAction = iota
+	// keepaliveRetry: the update failed, try again at the next tick
+	keepaliveRetry
+	// keepaliveExit: this process can no longer be sure it still owns
+	// what it holds, end it
+	keepaliveExit
+)
+
+// keepaliveFor decides what follows an update of lastSeen that returned
+// err, since was last written successfully. An entry no longer found was
+// aged out by another process, which may already have taken over what this
+// one owned, so it is exit at once. Any other error may pass with a
+// failover and is retried, but only while another process cannot yet see
+// the entry as aged out: past (missed-1) intervals without an update the
+// next tick may already be too late.
+func keepaliveFor(err error, since, interval time.Duration) keepaliveAction {
+	if err == nil {
+		return keepaliveOK
+	}
+	if errors.IsNotFound(err) {
+		return keepaliveExit
+	}
+	if since >= (defaultOwnerAgeUpdateMissed-1)*interval {
+		return keepaliveExit
+	}
+	return keepaliveRetry
+}
+
 func (t *ownerTableType) updateLastSeen() {
+	now := time.Now()
 	data := &ownerData{
-		LastSeen: time.Now().Unix(),
+		LastSeen: now.Unix(),
 	}
 	err := t.col.UpdateOne(context.Background(), t.key, data, false)
-	if err != nil {
+	switch keepaliveFor(err, now.Sub(t.lastUpdated), t.updateInterval) {
+	case keepaliveOK:
+		t.lastUpdated = now
+	case keepaliveRetry:
+		log.Printf("failed to update ownership table, retrying: %s", err)
+	case keepaliveExit:
 		log.Panicf("failed to update ownership table: %s", err)
 	}
 }
@@ -127,6 +169,7 @@ func (t *ownerTableType) allocateOwner(name string) error {
 	}
 
 	log.Printf("Registered Self as %s, in owner-table", t.key.Name)
+	t.lastUpdated = time.Now()
 
 	// start a go routine to keep updating the Last Seen time
 	// periodically, ensuring that we keep the entry active and
