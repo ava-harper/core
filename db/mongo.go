@@ -428,101 +428,143 @@ func (c *mongoCollection) Watch(ctx context.Context, filter any, cb WatchCallbac
 		return err
 	}
 
-	// start watching on the collection with the stream context
-	opts := options.ChangeStream().SetMaxAwaitTime(c.parent.client.maxAwaitTime)
-	stream, err := c.col.Watch(streamCtx, filter, opts)
-	if err != nil {
-		release()
-		return c.parent.client.streamOpenError(err)
-	}
-
-	// tracked before the loop starts, so a client closed at once still
-	// finds the stream's cursor
-	tracked := c.parent.client.trackStream(c.parent.db, c.colName, stream)
-
 	// take a snapshot of keyType for processing watch, here rather than
 	// in the loop, so a later SetKeyType on this collection does not race
 	// the loop's read
 	keyType := c.keyType
+
+	// each open, the first and every reopen after a failover, starts from
+	// the resume token the loop passes, or from now without one
+	open := func(ctx context.Context, token bson.Raw) (changeStream, error) {
+		opts := options.ChangeStream().SetMaxAwaitTime(c.parent.client.maxAwaitTime)
+		if token != nil {
+			opts.SetResumeAfter(token)
+		}
+		return c.openTracked(ctx, filter, opts)
+	}
+
+	// the first open is made here, so an error opening the stream is
+	// returned to the caller
+	first, err := open(streamCtx, nil)
+	if err != nil {
+		release()
+		return err
+	}
+
+	loop := newWatchLoop(open, func(stream changeStream) (string, error) {
+		return handleWatchEvent(stream, keyType, cb)
+	})
+	loop.first = first
 
 	// run the loop on stream in a separate go routine
 	// allowing the watch starter to resume control and work with
 	// managing Watch stream by virtue of passed context
 	go func() {
 		defer release()
-		// ensure closing of the open stream in case of returning from here
-		// keeping the handles and stack clean
-		// Note: this may not be required, if loop doesn't require it
-		// but still it is safe to keep ensuring appropriate cleanup
-		defer func() {
-			// ignore the error returned by stream close as of now
-			_ = stream.Close(context.Background())
-			c.parent.client.endStream(tracked)
-		}()
-		defer func() {
-			if !streamEndExpected(ctx, c.parent.client.done) {
-				// panic if the return from this function is not
-				// due to context being canceled or the client
-				// being closed
-				log.Panicf("End of stream observed due to error %s", stream.Err())
-			}
-		}()
-		for tracked.next(streamCtx, stream) {
-			var data bson.M
-			if err := stream.Decode(&data); err != nil {
-				log.Printf("Closing watch due to decoding error %s", err)
-				return
-			}
-
-			op, ok := data["operationType"].(string)
-			if !ok {
-				log.Printf("Closing watch due to error, unable to find decode operation type ")
-				return
-			}
-
-			var dk bson.M
-			mdk, err := bson.Marshal(data["documentKey"])
-			if err != nil {
-				log.Printf("Closing watch due to error, while bson Marshal dock Key : %q", err)
-				return
-			}
-
-			err = bson.Unmarshal(mdk, &dk)
-			if err != nil {
-				log.Printf("Closing watch due to error, while bson Unmarshal doc key : %q", err)
-				return
-			}
-
-			bKey, ok := dk["_id"].(bson.D)
-			if !ok {
-				log.Printf("Closing watch due to error, unable to find id")
-				return
-			}
-
-			// key that will be shared with callback function
-			var key any
-			if keyType != nil {
-				key = reflect.New(keyType.Elem()).Interface()
-			} else {
-				key = bson.M{}
-			}
-
-			marshaledData, err := bson.Marshal(bKey)
-			if err != nil {
-				log.Printf("Closing watch due to error, while bson Marshal : %q", err)
-				return
-			}
-
-			err = bson.Unmarshal(marshaledData, key)
-			if err != nil {
-				log.Printf("Closing watch due to error, while bson Unmarshal to key : %q", err)
-				return
-			}
-			cb(op, key)
-		}
+		c.runWatchLoop(ctx, streamCtx, loop)
 	}()
 
 	return nil
+}
+
+// handleWatchEvent decodes one change of a watched collection and passes
+// its operation type and document key to cb. Changes without a document
+// key (drop, rename, invalidate) are not passed on. An error means the
+// change could not be decoded, the watch loop then skips it.
+func handleWatchEvent(stream changeStream, keyType reflect.Type, cb WatchCallbackfn) (string, error) {
+	var data bson.M
+	if err := stream.Decode(&data); err != nil {
+		return "", errors.Wrapf(errors.InvalidArgument, "decoding change: %s", err)
+	}
+
+	op, ok := data["operationType"].(string)
+	if !ok {
+		return "", errors.Wrap(errors.InvalidArgument, "change without operation type")
+	}
+
+	if _, ok := data["documentKey"]; !ok {
+		switch op {
+		case "invalidate", "drop", "rename", "dropDatabase":
+			return op, nil
+		}
+	}
+
+	var dk bson.M
+	mdk, err := bson.Marshal(data["documentKey"])
+	if err != nil {
+		return op, errors.Wrapf(errors.InvalidArgument, "marshalling document key: %s", err)
+	}
+
+	err = bson.Unmarshal(mdk, &dk)
+	if err != nil {
+		return op, errors.Wrapf(errors.InvalidArgument, "unmarshalling document key: %s", err)
+	}
+
+	bKey, ok := dk["_id"].(bson.D)
+	if !ok {
+		return op, errors.Wrap(errors.InvalidArgument, "document key without a document _id")
+	}
+
+	// key that will be shared with callback function
+	var key any
+	if keyType != nil {
+		key = reflect.New(keyType.Elem()).Interface()
+	} else {
+		key = bson.M{}
+	}
+
+	marshaledData, err := bson.Marshal(bKey)
+	if err != nil {
+		return op, errors.Wrapf(errors.InvalidArgument, "marshalling key: %s", err)
+	}
+
+	err = bson.Unmarshal(marshaledData, key)
+	if err != nil {
+		return op, errors.Wrapf(errors.InvalidArgument, "unmarshalling key: %s", err)
+	}
+	cb(op, key)
+	return op, nil
+}
+
+// trackedStream is a change stream open through the client, adapted to the
+// watch loop: it reads through its openStream record and kills its cursor
+// when closed, so each stream the loop reopens is tracked on its own
+type trackedStream struct {
+	*mongo.ChangeStream
+	client  *mongoClient
+	tracked *openStream
+}
+
+func (s *trackedStream) Next(ctx context.Context) bool {
+	return s.tracked.next(ctx, s.ChangeStream)
+}
+
+func (s *trackedStream) Close(ctx context.Context) error {
+	err := s.ChangeStream.Close(ctx)
+	s.client.endStream(s.tracked)
+	return err
+}
+
+// openTracked opens a change stream on the collection and tracks it, so a
+// client closed at once still finds the stream's cursor
+func (c *mongoCollection) openTracked(ctx context.Context, pipeline any, opts *options.ChangeStreamOptionsBuilder) (changeStream, error) {
+	stream, err := c.col.Watch(ctx, pipeline, opts)
+	if err != nil {
+		return nil, c.parent.client.streamOpenError(err)
+	}
+	tracked := c.parent.client.trackStream(c.parent.db, c.colName, stream)
+	return &trackedStream{ChangeStream: stream, client: c.parent.client, tracked: tracked}, nil
+}
+
+// runWatchLoop runs loop until the stream stops. A stream that ends with
+// an error that resuming cannot fix, or that lost continuity with nothing
+// registered to resync, ends the process as before, unless the end is due
+// to the caller's context being canceled or the client being closed.
+func (c *mongoCollection) runWatchLoop(ctx, streamCtx context.Context, loop *watchLoop) {
+	err := loop.run(streamCtx)
+	if err != nil && !streamEndExpected(ctx, c.parent.client.done) {
+		log.Panicf("End of stream observed due to error %s", err)
+	}
 }
 
 // Aggregate runs a MongoDB aggregation pipeline against the collection and
@@ -628,14 +670,6 @@ func (c *mongoCollection) startEventLogger(ctx context.Context, eventType reflec
 		}()
 	*/
 
-	opts := options.ChangeStream().SetMaxAwaitTime(c.parent.client.maxAwaitTime)
-	opts.SetFullDocumentBeforeChange(options.WhenAvailable)
-	opts.SetFullDocument(options.WhenAvailable)
-
-	if timestamp != nil {
-		opts.SetStartAtOperationTime(timestamp)
-	}
-
 	// the stream runs under a context that also ends when the client
 	// is closed, so closing the client ends the event logger
 	streamCtx, release, err := c.parent.client.streamContext(ctx)
@@ -643,54 +677,58 @@ func (c *mongoCollection) startEventLogger(ctx context.Context, eventType reflec
 		return err
 	}
 
-	// start watching on the collection with the stream context
-	stream, err := c.col.Watch(streamCtx, mongo.Pipeline{}, opts)
-	if err != nil {
-		release()
-		return c.parent.client.streamOpenError(err)
+	// the first open starts at the caller's timestamp, if any; every reopen
+	// after a failover resumes after the last event's token, or starts from
+	// now without one
+	opened := false
+	open := func(ctx context.Context, token bson.Raw) (changeStream, error) {
+		opts := options.ChangeStream().SetMaxAwaitTime(c.parent.client.maxAwaitTime)
+		opts.SetFullDocumentBeforeChange(options.WhenAvailable)
+		opts.SetFullDocument(options.WhenAvailable)
+		if token != nil {
+			opts.SetResumeAfter(token)
+		} else if timestamp != nil && !opened {
+			opts.SetStartAtOperationTime(timestamp)
+		}
+		stream, err := c.openTracked(ctx, mongo.Pipeline{}, opts)
+		if err == nil {
+			opened = true
+		}
+		return stream, err
 	}
 
-	// tracked before the loop starts, so a client closed at once still
-	// finds the stream's cursor
-	tracked := c.parent.client.trackStream(c.parent.db, c.colName, stream)
+	first, err := open(streamCtx, nil)
+	if err != nil {
+		release()
+		return err
+	}
+
+	loop := newWatchLoop(open, func(stream changeStream) (string, error) {
+		event := reflect.New(eventType)
+		if err := stream.Decode(event.Interface()); err != nil {
+			return "", errors.Wrapf(errors.InvalidArgument, "decoding event: %s", err)
+		}
+		method := event.MethodByName("LogEvent")
+		if !method.IsValid() {
+			log.Println("Invalid Log Events method, skipping event logging")
+		} else {
+			method.Call([]reflect.Value{})
+		}
+		// the operation type is only needed to see an invalidate
+		var op struct {
+			OperationType string `bson:"operationType"`
+		}
+		_ = stream.Decode(&op)
+		return op.OperationType, nil
+	})
+	loop.first = first
 
 	// run the loop on stream in a separate go routine
 	// allowing the watch starter to resume control and work with
 	// managing Watch stream by virtue of passed context
 	go func() {
 		defer release()
-		// ensure closing of the open stream in case of returning from here
-		// keeping the handles and stack clean
-		// Note: this may not be required, if loop doesn't require it
-		// but still it is safe to keep ensuring appropriate cleanup
-		defer func() {
-			// ignore the error returned by stream close as of now
-			_ = stream.Close(context.Background())
-			c.parent.client.endStream(tracked)
-		}()
-		defer func() {
-			if !streamEndExpected(ctx, c.parent.client.done) {
-				// panic if the return from this function is not
-				// due to context being canceled or the client
-				// being closed
-				log.Panicf("End of stream observed due to error %s", stream.Err())
-			}
-		}()
-		for tracked.next(streamCtx, stream) {
-			event := reflect.New(eventType)
-
-			if err := stream.Decode(event.Interface()); err != nil {
-				log.Printf("Closing watch due to decoding error %s", err)
-				return
-			}
-
-			method := event.MethodByName("LogEvent")
-			if !method.IsValid() {
-				log.Println("Invalid Log Events method, skipping event logging")
-			} else {
-				method.Call([]reflect.Value{})
-			}
-		}
+		c.runWatchLoop(ctx, streamCtx, loop)
 	}()
 
 	return nil

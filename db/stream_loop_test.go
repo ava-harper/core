@@ -448,3 +448,37 @@ func TestWatchLoopStateWhileResuming(t *testing.T) {
 		t.Errorf("states = %v, want [resuming live]", seen)
 	}
 }
+
+func TestWatchLoopContinuityLostWithoutResyncFails(t *testing.T) {
+	h := newHarness(t,
+		openResult{stream: &fakeStream{events: []fakeEvent{{op: "insert", token: "t1"}}, err: errHistory}},
+	)
+	h.loop.onResync = nil
+	err := h.loop.run(context.Background())
+	if !base.Is(err, errContinuityLost) {
+		t.Fatalf("run returned %v, want errContinuityLost", err)
+	}
+	if hl := h.loop.Health(); hl.State != StreamFailed {
+		t.Errorf("state = %v, want failed", hl.State)
+	}
+	if len(h.tokens) != 1 {
+		t.Errorf("reopened %d times after losing continuity without a resync", len(h.tokens)-1)
+	}
+}
+
+func TestWatchLoopUsesFirstStream(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	first := &fakeStream{events: []fakeEvent{{op: "insert", token: "t1"}}, err: errNotPrimary}
+	after := &fakeStream{}
+	after.onEnd = cancel
+	h := newHarness(t, openResult{stream: after})
+	h.loop.first = first
+	if err := h.loop.run(ctx); err != nil {
+		t.Fatalf("run returned %v", err)
+	}
+	// only the reopen goes through open, with the first stream's token
+	if want := []string{"t1"}; !eqStrings(h.tokens, want) {
+		t.Errorf("open tokens = %v, want %v", h.tokens, want)
+	}
+}

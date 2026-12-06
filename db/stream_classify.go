@@ -67,6 +67,7 @@ const (
 	codeAuthenticationFailed    int32 = 18
 	codeCursorNotFound          int32 = 43
 	codeInvalidResumeToken      int32 = 260
+	codeChangeStreamFatalError  int32 = 280
 	codeChangeStreamHistoryLost int32 = 286
 	codeBadPipelineStage1       int32 = 40323
 	codeBadPipelineStage2       int32 = 40324
@@ -144,7 +145,8 @@ func classifyStreamEnd(parent context.Context, end streamEnd) streamErrClass {
 	if base.As(err, &cmdErr) {
 		switch cmdErr.Code {
 		case codeAuthenticationFailed, codeUnauthorized,
-			codeBadPipelineStage1, codeBadPipelineStage2:
+			codeBadPipelineStage1, codeBadPipelineStage2,
+			codeChangeStreamFatalError:
 			return streamFatal
 		case codeChangeStreamHistoryLost, codeInvalidResumeToken:
 			return streamContinuityLost

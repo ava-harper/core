@@ -5,6 +5,7 @@ package db
 
 import (
 	"context"
+	base "errors"
 	"log"
 	"math/rand/v2"
 	"sync"
@@ -95,6 +96,10 @@ const (
 	defaultResumeBudget = 5 * time.Minute
 )
 
+// errContinuityLost ends a watch loop that lost continuity and has no
+// resync hook to make up for the events it may have missed
+var errContinuityLost = base.New("change stream lost continuity and no resync is registered")
+
 // watchLoop keeps one change stream delivering events across failovers:
 // it reopens from the last resume token with jittered backoff while the
 // cluster recovers, and resyncs once events may have been missed
@@ -103,8 +108,13 @@ type watchLoop struct {
 	handle eventHandler
 	// onResync runs after continuity was lost and the stream was reopened
 	// from now, so the consumer can reload what it may have missed; changes
-	// made while it runs are delivered after it returns
+	// made while it runs are delivered after it returns. Without it, a loss
+	// of continuity ends the loop with errContinuityLost, since nothing
+	// would make up for the missed events.
 	onResync func(ctx context.Context)
+	// first is a stream already opened by the caller, used for the first
+	// iteration instead of calling open
+	first changeStream
 
 	backoffBase  time.Duration
 	backoffCap   time.Duration
@@ -194,12 +204,23 @@ func (w *watchLoop) run(ctx context.Context) error {
 
 	// continuityLost drops the token so the next open starts from now, and
 	// asks for the resync hook to run once it is open
-	continuityLost := func(err error) {
+	continuityLost := func(err error) bool {
+		if w.onResync == nil {
+			w.setState(StreamFailed, err)
+			return false
+		}
 		token = nil
 		resync = true
 		budgetFrom = time.Time{}
 		attempt = 0
 		w.setState(StreamResyncing, err)
+		return true
+	}
+	lostErr := func(err error) error {
+		if err == nil {
+			return errContinuityLost
+		}
+		return base.Join(errContinuityLost, err)
 	}
 	// ended decides what to do after an open failed or a stream ended; it
 	// returns false with the loop's result when the loop must end
@@ -214,14 +235,18 @@ func (w *watchLoop) run(ctx context.Context) error {
 			return false, end.err
 		case streamContinuityLost:
 			log.Printf("change stream lost continuity: %v", end.err)
-			continuityLost(end.err)
+			if !continuityLost(end.err) {
+				return false, lostErr(end.err)
+			}
 		default:
 			if budgetFrom.IsZero() {
 				budgetFrom = w.now()
 			}
 			if w.now().Sub(budgetFrom) > w.resumeBudget {
 				log.Printf("change stream resume budget exhausted: %v", end.err)
-				continuityLost(end.err)
+				if !continuityLost(end.err) {
+					return false, lostErr(end.err)
+				}
 			} else if !resync {
 				w.setState(StreamResuming, end.err)
 			}
@@ -236,7 +261,11 @@ func (w *watchLoop) run(ctx context.Context) error {
 
 	for {
 		var err error
-		stream, err = w.open(ctx, token)
+		if w.first != nil {
+			stream, w.first = w.first, nil
+		} else {
+			stream, err = w.open(ctx, token)
+		}
 		if err != nil {
 			if ok, res := ended(streamEnd{err: err, resumedWithToken: token != nil}); !ok {
 				return res

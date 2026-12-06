@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
 
 	"github.com/go-core-stack/core/errors"
 )
@@ -188,15 +189,16 @@ func Test_CloseTwice(t *testing.T) {
 // stream is made to end while its client stays open.
 const streamEndChildEnv = "CORE_DB_TEST_STREAM_END_CHILD"
 
-// A stream that ends for any other reason while the client is open still
-// ends the process, as before. Each case runs in a child process, since
-// the panic happens in the watch goroutine and ends the whole binary.
+// A stream that ends with an error resuming cannot fix, while the client
+// is open, still ends the process, as before. The case runs in a child
+// process, since the panic happens in the watch goroutine and ends the
+// whole binary.
 func Test_UnexpectedStreamEndStillPanics(t *testing.T) {
 	if mode := os.Getenv(streamEndChildEnv); mode != "" {
 		runStreamEndChild(t, mode)
 		return
 	}
-	for _, mode := range []string{"deadline", "undecodable-key"} {
+	for _, mode := range []string{"projected-id"} {
 		t.Run(mode, func(t *testing.T) {
 			cmd := exec.Command(os.Args[0], "-test.run=^Test_UnexpectedStreamEndStillPanics$", "-test.count=1")
 			cmd.Env = append(os.Environ(), streamEndChildEnv+"="+mode)
@@ -219,25 +221,21 @@ func runStreamEndChild(t *testing.T, mode string) {
 	}
 
 	switch mode {
-	case "deadline":
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		if err := col.Watch(ctx, nil, func(string, any) {}); err != nil {
-			t.Fatalf("failed to start watch: %s", err)
-		}
-	case "undecodable-key":
-		// an _id that is not a document cannot be decoded into a key;
-		// the process ends before it could clean up, so clear any
-		// row an earlier run left behind first
+	case "projected-id":
+		// a pipeline that removes _id leaves events without a resume
+		// token, which the server refuses with ChangeStreamFatalError
+		// the process ends before it could clean up, so clear any row an
+		// earlier run left behind first
 		coll := col.(*mongoCollection).col
-		badKey := bson.D{{Key: "_id", Value: "not-a-document"}}
-		if _, err := coll.DeleteOne(context.Background(), badKey); err != nil {
+		row := bson.D{{Key: "_id", Value: bson.D{{Key: "name", Value: "projected"}}}}
+		if _, err := coll.DeleteOne(context.Background(), row); err != nil {
 			t.Fatalf("failed to clear: %s", err)
 		}
-		if err := col.Watch(context.Background(), nil, func(string, any) {}); err != nil {
+		pipeline := mongo.Pipeline{bson.D{{Key: "$project", Value: bson.D{{Key: "_id", Value: 0}}}}}
+		if err := col.Watch(context.Background(), pipeline, func(string, any) {}); err != nil {
 			t.Fatalf("failed to start watch: %s", err)
 		}
-		if _, err := coll.InsertOne(context.Background(), badKey); err != nil {
+		if _, err := coll.InsertOne(context.Background(), row); err != nil {
 			t.Fatalf("failed to insert: %s", err)
 		}
 	default:
@@ -246,4 +244,63 @@ func runStreamEndChild(t *testing.T, mode string) {
 
 	// the watch goroutine is expected to end the process before this
 	time.Sleep(10 * time.Second)
+}
+
+// A watch whose context passes its deadline ends quietly, as one that is
+// canceled does, rather than ending the process.
+func Test_DeadlineEndsWatchQuietly(t *testing.T) {
+	before := streamLoops()
+	client := newWatchTestClient(t)
+	t.Cleanup(func() { _ = client.(io.Closer).Close() })
+	col := client.GetCollection("test", "watch-deadline")
+	if err := col.SetKeyType(reflect.TypeOf(&MyKey{})); err != nil {
+		t.Fatalf("failed to set key type: %s", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := col.Watch(ctx, nil, func(string, any) {}); err != nil {
+		t.Fatalf("failed to start watch: %s", err)
+	}
+	waitStreamLoops(t, before)
+}
+
+// A change whose key cannot be decoded is skipped, and the watch goes on
+// delivering the changes after it.
+func Test_UndecodableKeyIsSkipped(t *testing.T) {
+	client := newWatchTestClient(t)
+	t.Cleanup(func() { _ = client.(io.Closer).Close() })
+	col := client.GetCollection("test", "watch-undecodable")
+	if err := col.SetKeyType(reflect.TypeOf(&MyKey{})); err != nil {
+		t.Fatalf("failed to set key type: %s", err)
+	}
+	coll := col.(*mongoCollection).col
+	badKey := bson.D{{Key: "_id", Value: "not-a-document"}}
+	goodKey := bson.D{{Key: "_id", Value: bson.D{{Key: "name", Value: "after-bad"}}}}
+	for _, k := range []bson.D{badKey, goodKey} {
+		if _, err := coll.DeleteOne(context.Background(), k); err != nil {
+			t.Fatalf("failed to clear: %s", err)
+		}
+	}
+	got := make(chan string, 4)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := col.Watch(ctx, nil, func(op string, key any) {
+		got <- key.(*MyKey).Name
+	}); err != nil {
+		t.Fatalf("failed to start watch: %s", err)
+	}
+	if _, err := coll.InsertOne(context.Background(), badKey); err != nil {
+		t.Fatalf("failed to insert: %s", err)
+	}
+	if _, err := coll.InsertOne(context.Background(), goodKey); err != nil {
+		t.Fatalf("failed to insert: %s", err)
+	}
+	select {
+	case name := <-got:
+		if name != "after-bad" {
+			t.Fatalf("got key %q, want after-bad", name)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatalf("no change delivered after the undecodable one")
+	}
 }

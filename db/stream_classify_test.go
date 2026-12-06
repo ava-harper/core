@@ -50,6 +50,7 @@ func TestClassifyStreamEnd(t *testing.T) {
 		// fatal server errors
 		{"auth failed", alive, streamEnd{err: cmdErr(18)}, streamFatal},
 		{"unauthorized", alive, streamEnd{err: cmdErr(13)}, streamFatal},
+		{"change stream fatal (pipeline modified _id)", alive, streamEnd{err: cmdErr(280)}, streamFatal},
 		{"bad pipeline 40323", alive, streamEnd{err: cmdErr(40323)}, streamFatal},
 		{"bad pipeline 40324", alive, streamEnd{err: cmdErr(40324)}, streamFatal},
 		{"failed to parse, no token", alive, streamEnd{err: cmdErr(9)}, streamFatal},
